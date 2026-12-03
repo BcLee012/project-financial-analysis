@@ -592,8 +592,8 @@ table.cmp thead th{background:color-mix(in srgb,var(--accent-bg) 55%,var(--paper
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="rules.js?v=20261118"></script>
-<script src="cases.js?v=20261118"></script>
-<script src="policy.js"></script>
+<script src="cases.js?v=20261203-2"></script>
+<script src="policy.js?v=20261203-2"></script>
 <script>
 'use strict';
 /* =====================================================================
@@ -637,10 +637,10 @@ const DEFAULTS = {
   dAr:30, dMat:30, dFuel:30, dWip:20, dFg:20, dCash:30, dAp:60,
   wcLoanRate:0.04, wcLoanRatio:0.50,
   // 附表10 利润分配
-  incomeTax:0.25, incomeTaxRates:[], surplusR:0.10, welfareR:0.10,
+  incomeTax:0.25, incomeTaxRates:[], taxLossMode:'none', surplusR:0.10, welfareR:0.10,
   // 计算口径：current 现行规范（融资前剔除建设期利息、资本金现金流计全部利息与流资本金偿还）
   //           legacy 原表复现（建设期利息计入融资前投资、资本金现金流仅计长期借款利息）
-  caliber:'current',
+  caliber:'current', cashFlowTiming:'opening',
   // 评价基准（判断标准）
   i0:0.10, i0Pre:null, i0Equity:null, ptBase:4.5, pdBase:5.0,
 };
@@ -680,13 +680,81 @@ const f2=v=>v==null||!isFinite(v)?'—':(Math.round(v*100)/100).toLocaleString('
 const pc=(v,d=2)=>v==null||!isFinite(v)?'—':(v*100).toFixed(d)+'%';
 const sgn=v=>v<0?'neg':'pos';
 function npv(rate,cfs){let s=0;for(let t=0;t<cfs.length;t++)s+=cfs[t]/Math.pow(1+rate,t);return s;}
-function irr(cfs){
-  const f=r=>npv(r,cfs);
-  let lo=-0.95,hi=10,flo=f(lo),fhi=f(hi);
-  if(!isFinite(flo)||!isFinite(fhi)||flo*fhi>0)return NaN;
-  for(let i=0;i<200;i++){const m=(lo+hi)/2,fm=f(m);if(Math.abs(fm)<1e-10)return m;
-    if(flo*fm<0){hi=m;fhi=fm}else{lo=m;flo=fm}}
-  return (lo+hi)/2;
+function irrResult(cfs){
+  if(!cfs.every(Number.isFinite))return {value:NaN,status:'range'};
+  const first=cfs.findIndex(value=>value!==0);
+  if(first<0 || !cfs.some(value=>value<0) || !cfs.some(value=>value>0)){
+    return {value:NaN,status:'noSignChange'};
+  }
+  const flows=cfs.slice(first);
+  while(flows[flows.length-1]===0)flows.pop();
+  let previous=Math.sign(flows[0]),changes=0;
+  for(const value of flows){
+    if(value===0)continue;
+    const sign=Math.sign(value);
+    if(sign!==previous)changes++;
+    previous=sign;
+  }
+  // Only report a rate when the cash-flow pattern guarantees a unique investment IRR.
+  if(changes>1)return {value:NaN,status:'nonConventional'};
+  if(flows[0]>0)return {value:NaN,status:'financing'};
+  if(flows.reduce((sum,value)=>sum+value,0)===0)return {value:0,status:'ok'};
+
+  // Search log(1+r). Shift all discount exponents by the same amount
+  // to avoid overflow near -100% or for very large positive rates.
+  const terms=flows.flatMap((value,year)=>value===0?[]:[{year,sign:Math.sign(value),log:Math.log(Math.abs(value))}]);
+  const residual=logRate=>{
+    const exponents=terms.map(term=>term.log-term.year*logRate);
+    const maxExponent=Math.max(...exponents);
+    let sum=0,total=0;
+    for(let i=0;i<terms.length;i++){
+      const weight=Math.exp(exponents[i]-maxExponent);
+      sum+=weight*terms[i].sign;
+      total+=weight;
+    }
+    return sum/total;
+  };
+  let lo=Math.log(Number.EPSILON/2),hi=Math.log(Number.MAX_VALUE);
+  if(residual(lo)<0 || residual(hi)>0)return {value:NaN,status:'range'};
+  for(let i=0;i<100;i++){
+    const mid=lo+(hi-lo)/2;
+    if(mid===lo||mid===hi)break;
+    if(residual(mid)>0)lo=mid;
+    else hi=mid;
+  }
+  const value=Math.expm1(lo+(hi-lo)/2);
+  if(!Number.isFinite(value)||value<=-1||Math.abs(residual(Math.log1p(value)))>1e-8){
+    return {value:NaN,status:'range'};
+  }
+  return {value,status:'ok'};
+}
+function irr(cfs){return irrResult(cfs).value;}
+const IRR_REASON={
+  noSignChange:'现金流缺少正、负两种符号',
+  nonConventional:'现金流多次变号，无法用单一 IRR 评价',
+  financing:'现金流先流入后流出，属于融资型现金流',
+  range:'超出可可靠求解的数值范围',
+};
+function irrDisplay(value,status){return status==='ok'?pc(value):(IRR_REASON[status]||'无法确定');}
+function calculateIncomeTax(profit,rates,lossYears){
+  const losses=[],tax=[],used=[],taxable=[],remaining=[];
+  for(let year=0;year<profit.length;year++){
+    while(losses.length && year-losses[0].year>lossYears)losses.shift();
+    let income=Math.max(profit[year],0);
+    const before=income;
+    while(income>0 && losses.length){
+      const covered=Math.min(income,losses[0].amount);
+      income-=covered;
+      losses[0].amount-=covered;
+      if(losses[0].amount===0)losses.shift();
+    }
+    if(lossYears>0 && profit[year]<0)losses.push({year,amount:-profit[year]});
+    used.push(before-income);
+    taxable.push(income);
+    tax.push(income*rates[year]);
+    remaining.push(losses.reduce((total,loss)=>total+loss.amount,0));
+  }
+  return {tax,used,taxable,remaining};
 }
 /* 回收期: cfs 下标0=建设期第1年; 返回从建设期算起的年数 */
 function payback(cfs,rate=0,legacy=false){
@@ -708,6 +776,7 @@ function normalizeState(st){
   st.buildYears=Math.min(10,Math.max(1,Math.round(+st.buildYears)||2));
   st.opYears=Math.min(30,Math.max(1,Math.round(+st.opYears)||4));
   st.incomeTaxRates=resizeArr(st.incomeTaxRates,st.opYears,()=>null);
+  if(st.taxLossMode===undefined)st.taxLossMode='none';
   st.load=resizeArr(st.load,st.opYears,i=>i===0?0.6:(i===1?0.8:1));
   st.invSplit=resizeArr(st.invSplit,st.buildYears,()=>0);
   st.loanRatio=resizeArr(st.loanRatio,st.buildYears,()=>0.5);
@@ -715,6 +784,7 @@ function normalizeState(st){
   if(!st.repayMethod)st.repayMethod='equalPrincipal';
   if(!st.buildIntMode)st.buildIntMode='half';
   if(!st.caliber)st.caliber='current';
+  if(st.cashFlowTiming===undefined)st.cashFlowTiming='opening';
   if(!st.province)st.province='北京市';
   if(!st.location)st.location='urban';
   if(!st.industryKey)st.industryKey='manufacturing';
@@ -754,10 +824,10 @@ function computeModel(s,mult){
 
   /* 附表4 投资使用计划与资金筹措（含建设期利息） */
   const splitSum=s.invSplit.reduce((a,b)=>a+b,0);
-  if(!(splitSum>0)||!s.invSplit.every(v=>Number.isFinite(v)&&v>=0)){
+  if(!Number.isFinite(splitSum)||!(splitSum>0)||!s.invSplit.every(v=>Number.isFinite(v)&&v>=0)){
     throw new RangeError('各年建设投资比例须非负，且合计大于 0');
   }
-  const invY=s.invSplit.map(x=>conInv*(+x||0)/splitSum);// 各年建设投资(归一化)
+  const invY=s.invSplit.map(x=>conInv*(x/splitSum));    // 各年建设投资(归一化)
   const loanY=invY.map((v,t)=>v*(+(s.loanRatio[t]??0)||0));   // 各年借款
   const capBuildY=invY.map((v,t)=>v-loanY[t]);          // 各年资本金(建设投资)
   const half=s.buildIntMode==='half'?0.5:1;
@@ -779,10 +849,10 @@ function computeModel(s,mult){
   const dep1Y=[],dep2Y=[],dep3Y=[],depTotY=[],faNet=[],aiDepY=[];
   let cumDep=0,cumAiDep=0;
   for(let y=0;y<nO;y++){
-    const buildingDepFactor=y<s.depYears?(1-s.salvageRate)/s.depYears:0;
+    const buildingDepFactor=(1-s.salvageRate)/s.depYears*Math.max(0,Math.min(1,s.depYears-y));
     const d1=fa1_0*buildingDepFactor;
-    const d2=y<s.depYears?fa2_0*(1-s.salvageRate)/s.depYears:0;
-    const d3=y<s.landDepYears?fa3_0/s.landDepYears:0;
+    const d2=fa2_0*buildingDepFactor;
+    const d3=fa3_0/s.landDepYears*Math.max(0,Math.min(1,s.landDepYears-y));
     dep1Y.push(d1);dep2Y.push(d2);dep3Y.push(d3);
     const d=d1+d2+d3;depTotY.push(d);cumDep+=d;faNet.push(faTotal-cumDep);
     const aiDep=fa1Base*buildingDepFactor+d2+d3;
@@ -792,9 +862,11 @@ function computeModel(s,mult){
   /* 附表6 无形及其他资产摊销 */
   const amPatent=s.patentAmortYears>0?patent/s.patentAmortYears:0;
   const amStartup=s.startupAmortYears>0?startup/s.startupAmortYears:0;
-  const amortY=[],iaNet=[];let cumAm=0;
+  const patentAmY=[],startupAmY=[],amortY=[],iaNet=[];let cumAm=0;
   for(let y=0;y<nO;y++){
-    const a=(y<s.patentAmortYears?amPatent:0)+(y<s.startupAmortYears?amStartup:0);
+    patentAmY.push(amPatent*Math.max(0,Math.min(1,s.patentAmortYears-y)));
+    startupAmY.push(amStartup*Math.max(0,Math.min(1,s.startupAmortYears-y)));
+    const a=patentAmY[y]+startupAmY[y];
     amortY.push(a);cumAm+=a;iaNet.push(Math.max(0,patent+startup-cumAm));
   }
 
@@ -841,24 +913,20 @@ function computeModel(s,mult){
   /* 附表3 借款还本付息（等额本金 / 等额本息） */
   const ltP0=loanY.reduce((a,b)=>a+b,0)+buildIntTotal;  // 投产期初借款本息和
   const nRep=Math.min(Math.max(1,Math.round(s.repayYears)||1),nO);
-  const repayY=[],ltIntY=[],ltBalY=[];let bal=ltP0,annuity=null;
-  if(s.repayMethod==='equalInstallment'&&ltP0>0){
-    const r=s.ltRate;
-    annuity=r>0?ltP0*r*Math.pow(1+r,nRep)/(Math.pow(1+r,nRep)-1):ltP0/nRep;
-    for(let y=0;y<nO;y++){
-      if(y<nRep&&bal>1e-9){
-        const it=bal*r;let pr=annuity-it;if(pr>bal)pr=bal;
-        ltIntY.push(it);repayY.push(pr);bal-=pr;
-      }else{ltIntY.push(0);repayY.push(0);}
-      ltBalY.push(Math.max(bal,0));
-    }
-  }else{
-    const per=ltP0/nRep;
-    for(let y=0;y<nO;y++){
-      if(y<nRep&&bal>1e-9){ltIntY.push(bal*s.ltRate);bal-=per;repayY.push(per);}
-      else{ltIntY.push(0);repayY.push(0);}
-      ltBalY.push(Math.max(bal,0));
-    }
+  const repayY=[],ltIntY=[],ltBalY=[];
+  const installments=s.repayMethod==='equalInstallment';
+  const rate=s.ltRate;
+  const per=ltP0/nRep;
+  const annuity=installments?(rate===0?per:ltP0*(rate/-Math.expm1(-nRep*Math.log1p(rate)))):null;
+  let bal=ltP0;
+  for(let y=0;y<nO;y++){
+    const interest=y<nRep?bal*rate:0;
+    const principal=y>=nRep?0:y===nRep-1?bal:
+      Math.min(bal,installments?Math.max(0,annuity-interest):per);
+    ltIntY.push(interest);
+    repayY.push(principal);
+    bal-=principal;
+    ltBalY.push(bal);
   }
   const intTotalY=load.map((l,y)=>ltIntY[y]+wcIntY[y]); // 利息支出合计
   const debtPrincipalY=repayY.map((v,y)=>v+wcPrincipalY[y]);
@@ -893,22 +961,27 @@ function computeModel(s,mult){
   /* 附表10 损益表 */
   const profitY=load.map((l,y)=>revY[y]-taxSurY[y]-totCostY[y]);
   const incomeTaxRates=load.map((_,y)=>s.incomeTaxRates?.[y]??s.incomeTax);
-  const incTaxY=profitY.map((v,y)=>Math.max(v,0)*incomeTaxRates[y]);
-  const aiTaxY=isCurrent
-    ?revY.map((v,y)=>Math.max(v-taxSurY[y]-aiOpcY[y]-aiDepY[y]-amortY[y],0)*incomeTaxRates[y])
-    :incTaxY;
+  const taxLossYears=isCurrent&&s.taxLossMode==='fiveYears'?5:0;
+  const equityTax=calculateIncomeTax(profitY,incomeTaxRates,taxLossYears);
+  const aiTax=isCurrent
+    ?calculateIncomeTax(revY.map((v,y)=>v-taxSurY[y]-aiOpcY[y]-aiDepY[y]-amortY[y]),incomeTaxRates,taxLossYears)
+    :equityTax;
+  const incTaxY=equityTax.tax,aiTaxY=aiTax.tax;
   const netProfitY=load.map((l,y)=>profitY[y]-incTaxY[y]);
   const surplusY=netProfitY.map(v=>Math.max(v,0)*s.surplusR);
   const welfareY=netProfitY.map(v=>Math.max(v,0)*s.welfareR);
   const undistY=load.map((l,y)=>netProfitY[y]-surplusY[y]-welfareY[y]);
   const cumUndistY=[];undistY.reduce((a,v,y)=>(cumUndistY[y]=a+v,a+v),0);
 
-  /* 现金流量表（时点 0..nB+nO：建设期 0..nB-1，时点 nB 流动资金投入，之后运营期） */
+  /* 现金流量表（含时点零）。建设资金及流动资金按选择的时点入账，运营收支按年末。 */
   const P=nB+nO+1;
-  const bookFA=faNet[nO-1];
+  const yearEnd=s.cashFlowTiming==='yearEnd';
+  const buildStart=yearEnd?1:0, workingStart=nB+buildStart;
+  const legacyPayback=!isCurrent&&!yearEnd;
+  const bookFA=Math.max(0,faNet[nO-1]);
   const recoveryRatio=isCurrent?(s.assetRecoveryRatio??1):1;
   const salvageFA=bookFA*recoveryRatio;
-  const aiSalvageFA=isCurrent?(fa1Base+fa2_0+fa3_0-cumAiDep)*recoveryRatio:salvageFA;
+  const aiSalvageFA=isCurrent?Math.max(0,fa1Base+fa2_0+fa3_0-cumAiDep)*recoveryRatio:salvageFA;
   const wcRecover=wcY[nO-1];                            // 回收流动资金
   const aiWcRecover=aiWcY[nO-1];
   const capWcY=wcIncY.map((v,y)=>v-wcLoanY[y]);         // 资本金用于流动资金
@@ -917,19 +990,19 @@ function computeModel(s,mult){
   const z=()=>new Array(P).fill(0);
   const aiIn=z(),aiOut=z(),eqIn=z(),eqOut=z();
   for(let t=0;t<nB;t++){
-    aiOut[t]+=isCurrent?invY[t]:fundTotalY[t];          // 现行口径融资前不计建设期利息
-    eqOut[t]+=capBuildY[t];
+    aiOut[t+buildStart]+=isCurrent?invY[t]:fundTotalY[t]; // 现行口径融资前不计建设期利息
+    eqOut[t+buildStart]+=capBuildY[t];
   }
   for(let y=0;y<nO;y++){
     const p=y+nB+1;
     const isFinal=y===nO-1;
     aiIn[p]+=revY[y]+(isFinal?aiSalvageFA+aiWcRecover:0);
     aiOut[p]+=aiOpcY[y]+taxSurY[y]+aiTaxY[y]+vatCreditChangeY[y];
-    aiOut[p-1]+=aiWcIncY[y];                            // 流动资金增额在运营年初投入
+    aiOut[workingStart+y]+=aiWcIncY[y];
     eqIn[p]+=revY[y]+(isFinal?salvageFA+wcRecover:0);
     const interest=isCurrent?intTotalY[y]:ltIntY[y];
     eqOut[p]+=repayY[y]+interest+opcY[y]+taxSurY[y]+incTaxY[y]+vatCreditChangeY[y];
-    eqOut[p-1]+=capWcCashY[y]+wcEarlyRepayY[y];
+    eqOut[workingStart+y]+=capWcCashY[y]+wcEarlyRepayY[y];
   }
   eqOut[P-1]+=wcFinalRepay;
   const aiCf=aiIn.map((v,p)=>v-aiOut[p]);
@@ -940,24 +1013,30 @@ function computeModel(s,mult){
 
   /* 指标 */
   const i0=s.i0, i0Pre=s.i0Pre??i0, i0Equity=s.i0Equity??i0;
+  const investmentIndicators=(after,pre,afterRate,preRate)=>{
+    const afterIrr=irrResult(after),preIrr=irrResult(pre);
+    const npvAfter=npv(afterRate,after),npvPre=npv(preRate,pre);
+    if(!Number.isFinite(npvAfter)||!Number.isFinite(npvPre))throw new RangeError('现金流或折现结果超出数值范围，请检查单位、金额与基准收益率');
+    return {npv:npvAfter,npvPre,irr:afterIrr.value,irrStatus:afterIrr.status,irrPre:preIrr.value,irrPreStatus:preIrr.status,
+      pt:payback(after,0,legacyPayback),ptPre:payback(pre,0,legacyPayback),pd:payback(after,afterRate,legacyPayback),pdPre:payback(pre,preRate,legacyPayback)};
+  };
   const M={
     eng,gBuild,gEquip,gInst,gEng,land,startup,patent,gOther,rsvBasic,rsvPrice,rsv,conInv,
     invY,loanY,capBuildY,intBuild,buildIntTotal,fundTotalY,
-    fa1_0,fa2_0,fa3_0,dep1Y,dep2Y,dep3Y,depTotY,faTotal,faNet,amPatent,amStartup,amortY,iaNet,
+    fa1_0,fa2_0,fa3_0,dep1Y,dep2Y,dep3Y,depTotY,faTotal,faNet,amPatent,amStartup,patentAmY,startupAmY,amortY,iaNet,
     matY,fuelY,wagY,repY,othY,opcY,
     tn,arY,invMatY,invFuelY,invWipY,invFgY,invY2,cashY,caY,apY,wcY,wcIncY,wcLoanY,wcIntY,
     wcDrawY,wcEarlyRepayY,wcFinalRepay,wcPrincipalY,debtPrincipalY,debtServiceY,
     ltP0,repayY,ltIntY,ltBalY,intTotalY,annuity,nRep,
     totCostY,fixCostY,varCostY,revY,grossRevY,vatY,outputVatY,inputVatY,vatCreditY,vatCreditChangeY,cityY,eduY,taxSurY,
-    profitY,incTaxY,incomeTaxRates,netProfitY,surplusY,welfareY,undistY,cumUndistY,
+    profitY,incTaxY,incomeTaxRates,equityTax,aiTax,taxLossYears,netProfitY,surplusY,welfareY,undistY,cumUndistY,
     bookFA,salvageFA,wcRecover,capWcY,capWcCashY,aiOpcY,aiTaxY,aiWcIncY,aiWcRecover,aiSalvageFA,
+    yearEnd,buildStart,workingStart,legacyPayback,
     aiIn,aiOut,aiCf,aiCfPre,aiCum:cum(aiCf),aiCumPre:cum(aiCfPre),
     eqIn,eqOut,eqCf,eqCfPre,eqCum:cum(eqCf),eqCumPre:cum(eqCfPre),
     ind:{
-      ai:{npv:npv(i0,aiCf),npvPre:npv(i0Pre,aiCfPre),irr:irr(aiCf),irrPre:irr(aiCfPre),
-          pt:payback(aiCf,0,!isCurrent),ptPre:payback(aiCfPre,0,!isCurrent),pd:payback(aiCf,i0,!isCurrent),pdPre:payback(aiCfPre,i0Pre,!isCurrent)},
-      eq:{npv:npv(i0Equity,eqCf),npvPre:npv(i0Equity,eqCfPre),irr:irr(eqCf),irrPre:irr(eqCfPre),
-          pt:payback(eqCf,0,!isCurrent),ptPre:payback(eqCfPre,0,!isCurrent),pd:payback(eqCf,i0Equity,!isCurrent),pdPre:payback(eqCfPre,i0Equity,!isCurrent)},
+      ai:investmentIndicators(aiCf,aiCfPre,i0,i0Pre),
+      eq:investmentIndicators(eqCf,eqCfPre,i0Equity,i0Equity),
     },
   };
 
@@ -1043,17 +1122,20 @@ function computeModel(s,mult){
 /* ---------- 可行性判断（严格按文档标准） ---------- */
 function judge(s,M){
   const i0=s.i0,i0Equity=s.i0Equity??i0,ptB=s.ptBase,pdB=s.pdBase;
+  const paybackItem=(key,label,val,limit)=>({key,label,val,unit:'年',
+    pass:limit!=null&&Number.isFinite(val)&&val<=limit,review:limit==null,
+    base:limit==null?'基准待确认':'≤ '+limit+' 年',disp:Number.isFinite(val)?f2(val)+' 年':'计算期内未回收'});
   const items=[
     {key:'npvAi', label:'全部投资净现值 NPV（税后）', val:M.ind.ai.npv, unit:'万元',
      pass:isFinite(M.ind.ai.npv)&&M.ind.ai.npv>=0, base:'≥ 0', disp:f2(M.ind.ai.npv)},
     {key:'irrAi', label:'全部投资内部收益率 IRR（税后）', val:M.ind.ai.irr, unit:'',
-     pass:isFinite(M.ind.ai.irr)&&M.ind.ai.irr>=i0, base:'≥ 基准收益率 '+pc(i0,0), disp:pc(M.ind.ai.irr)},
-    {key:'ptAi', label:'全部投资静态回收期（税后）', val:M.ind.ai.pt, unit:'年',
-     pass:isFinite(M.ind.ai.pt)&&M.ind.ai.pt<=ptB, base:'≤ '+ptB+' 年', disp:isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'计算期内未回收'},
-    {key:'pdAi', label:'全部投资动态回收期（税后）', val:M.ind.ai.pd, unit:'年',
-     pass:isFinite(M.ind.ai.pd)&&M.ind.ai.pd<=pdB, base:'≤ '+pdB+' 年', disp:isFinite(M.ind.ai.pd)?f2(M.ind.ai.pd)+' 年':'计算期内未回收'},
+     pass:isFinite(M.ind.ai.irr)&&M.ind.ai.irr>=i0, review:!Number.isFinite(M.ind.ai.irr),
+     base:'≥ 基准收益率 '+pc(i0,2), disp:irrDisplay(M.ind.ai.irr,M.ind.ai.irrStatus)},
+    paybackItem('ptAi','全部投资静态回收期（税后）',M.ind.ai.pt,ptB),
+    paybackItem('pdAi','全部投资动态回收期（税后）',M.ind.ai.pd,pdB),
     {key:'irrEq', label:'资本金内部收益率 IRR（税后）', val:M.ind.eq.irr, unit:'',
-     pass:isFinite(M.ind.eq.irr)&&M.ind.eq.irr>=i0Equity, base:'≥ 资本金基准收益率 '+pc(i0Equity,2), disp:pc(M.ind.eq.irr)},
+     pass:isFinite(M.ind.eq.irr)&&M.ind.eq.irr>=i0Equity, review:!Number.isFinite(M.ind.eq.irr),
+     base:'≥ 资本金基准收益率 '+pc(i0Equity,2), disp:irrDisplay(M.ind.eq.irr,M.ind.eq.irrStatus)},
     {key:'npvEq', label:'资本金净现值 NPV（税后）', val:M.ind.eq.npv, unit:'万元',
      pass:isFinite(M.ind.eq.npv)&&M.ind.eq.npv>=0, base:'≥ 0', disp:f2(M.ind.eq.npv)},
   ];
@@ -1074,6 +1156,9 @@ function judge(s,M){
   }
   const passAll=items.every(i=>i.pass!==false);
   return {items,passAll};
+}
+function judgmentLabel(item){
+  return item.review?'待复核':item.pass===null?'不适用':item.pass?'达标':'未达标';
 }
 
 /* ---------- 规则库接入（规则数据见 app/rules.js） ---------- */
@@ -1169,9 +1254,9 @@ function complianceCheck(s){
 }
 function INT_LBL_CAL(m){return m==='half'?'当年借款按半年计息':'当年借款全年计息';}
 </script>
-<script src="analysis.js"></script>
-<script src="insights.js"></script>
-<script src="project.js?v=20261118"></script>
+<script src="analysis.js?v=20261203-2"></script>
+<script src="insights.js?v=20261203-2"></script>
+<script src="project.js?v=20261203-2"></script>
 <script>
 'use strict';
 /* ================= 表单 ================= */
@@ -1247,12 +1332,17 @@ const SECTIONS=[
    {k:'wcLoanRate',l:'流动资金借款利率',u:'%',pct:1},{k:'wcLoanRatio',l:'流动资金借款比例',u:'%',pct:1}]},
  {title:'利润分配（附表 10）',items:[
    {k:'incomeTax',l:'所得税率',u:'%',pct:1},{k:'surplusR',l:'盈余公积金比例',u:'%',pct:1},{k:'welfareR',l:'盈余公益金比例',u:'%',pct:1}]},
- {title:'所得税逐年税率（留空采用统一税率）',dyn:'incomeTaxRates'},
+ {title:'所得税与亏损结转',dyn:'incomeTaxRates',items:[
+   {k:'taxLossMode',l:'运营期亏损处理（现行口径）',sel:[['none','不结转（教学简化口径）'],['fiveYears','模拟 5 年结转（独立纳税主体）']]},
+ ]},
  {title:'评价基准（判断标准）',items:[
    {k:'caliber',l:'计算口径',sel:[['current','现行规范口径'],['legacy','原表复现口径']]},
+   {k:'cashFlowTiming',l:'建设投资与流动资金的现金流时点',sel:[['opening','各年年初投入'],['yearEnd','各年年末归集（对照年末年表）']]},
    {k:'i0',l:'项目投资税后基准收益率',u:'%',pct:1},
    {k:'i0Pre',l:'项目投资税前基准收益率',u:'%（留空同税后）',pct:1,optional:1},
-   {k:'i0Equity',l:'资本金税后基准收益率',u:'%（留空同项目税后）',pct:1,optional:1},{k:'ptBase',l:'基准静态回收期',u:'年'},{k:'pdBase',l:'基准动态回收期',u:'年'}]},
+   {k:'i0Equity',l:'资本金税后基准收益率',u:'%（留空同项目税后）',pct:1,optional:1},
+   {k:'ptBase',l:'基准静态回收期',u:'年（留空待复核）',optional:1},
+   {k:'pdBase',l:'基准动态回收期',u:'年（留空待复核）',optional:1}]},
 ];
 
 function modelInputError(s){return projectIssue(s)?.message||'';}
@@ -1475,7 +1565,9 @@ function tr(label,vals,opt){
   const tds=vals.map(v=>{
     if(v==null)return `<td${opt.hl?' class="hl"':''}></td>`;
     if(typeof v==='string')return `<td class="${opt.hl?'hl ':''}" style="font-family:var(--sans)">${v}</td>`;
-    return `<td class="${opt.hl?'hl ':''}${sgn(v)}">${f2(v)}</td>`;
+    const digits=opt.percentDigits;
+    const format=digits==null?'':' data-export-percent="1"';
+    return `<td class="${opt.hl?'hl ':''}${sgn(v)}"${Number.isFinite(v)?' data-export-number="'+v+'"'+format:''}>${digits==null?f2(v):pc(v,digits)}</td>`;
   }).join('');
   return `<tr${opt.hl?' class="hl"':''}><td class="l">${label}</td>${tds}</tr>`;
 }
@@ -1613,21 +1705,21 @@ function generate(){
   const cuma=a=>{const r=[];a.reduce((x,v,i)=>(r[i]=x+v,x+v),0);return r;};
   const dcf=(a,r)=>a.map((v,t)=>v/Math.pow(1+r,t));
   const cumDep=cuma(M.depTotY);
-  const patentAmY=Array.from({length:nO},(_,y)=>y<s.patentAmortYears?M.amPatent:0);
-  const startupAmY=Array.from({length:nO},(_,y)=>y<s.startupAmortYears?M.amStartup:0);
   const bsGap=M.bs.map(b=>b.asset-b.liabEq);
 
   /* ---- P 时点现金流明细行 ---- */
-  const at=(arr,offset)=>{const r=z0(P);for(let y=0;y<nO;y++)r[y+offset]=arr[y];return r;};
+  const at=(arr,offset)=>{const r=z0(P);arr.forEach((value,y)=>{r[y+offset]=value;});return r;};
   const revP=at(M.revY,nB+1),opcP=at(M.opcY,nB+1),taxP=at(M.taxSurY,nB+1),incP=at(M.incTaxY,nB+1);
   const repayP=at(M.repayY,nB+1),ltIntP=at(M.ltIntY,nB+1);
-  const wcIncP=at(M.aiWcIncY,nB),capWcP=at(M.capWcCashY,nB);
+  const wcIncP=at(M.aiWcIncY,M.workingStart),capWcP=at(M.capWcCashY,M.workingStart);
   const aiOpcP=at(M.aiOpcY,nB+1),aiTaxP=at(M.aiTaxY,nB+1),vatCreditP=at(M.vatCreditChangeY,nB+1);
-  const fundP=z0(P).map((_,t)=>t<nB?M.fundTotalY[t]:0);
-  const capBP=z0(P).map((_,t)=>t<nB?M.capBuildY[t]:0);
+  const fundP=at(M.fundTotalY,M.buildStart);
+  const capBP=at(M.capBuildY,M.buildStart);
   const salvP=z0(P);salvP[P-1]=M.salvageFA;
   const wcRecP=z0(P);wcRecP[P-1]=M.wcRecover;
-  const phaseP=Array.from({length:P},(_,t)=>t<nB?'建设期':(t===nB?'投产期':'生产期'));
+  const phaseP=Array.from({length:P},(_,t)=>M.yearEnd?
+    (t===0?'折现基点':t<=nB?'建设期':'生产期'):
+    (t<nB?'建设期':t===nB?'投产期':'生产期'));
 
   const R=document.getElementById('reportRoot');
   const H=[];
@@ -1646,16 +1738,18 @@ function generate(){
     J.items.map(it=>`<div class="vcard${it.pass===false?' bad-top':''}">
       <div class="vk">${it.label}</div>
       <div class="vv${it.pass===false?' bad':''}">${it.disp}</div>
-      <div class="vb">判断标准：${it.base} → <b style="color:${it.pass===false?'#b91c1c':it.pass?'#166534':'#71778a'}">${it.pass===null?'不适用':it.pass?'达标':'未达标'}</b></div>
+      <div class="vb">判断标准：${it.base} → <b style="color:${it.pass===false?'#b91c1c':it.pass?'#166534':'#71778a'}">${judgmentLabel(it)}</b></div>
     </div>`).join('')}</div>`);
   const nyName='运营期第 '+(M.normalY+1)+' 年（'+yLblOp(M.normalY)+'）';
+  const staticBase=J.items.find(it=>it.key==='ptAi').base;
+  const dynamicBase=J.items.find(it=>it.key==='pdAi').base;
   H.push(`<div class="concl ${J.passAll?'':'bad'}">
     <h4>${J.passAll?'✓ 综合评估结论：项目财务可行（适用指标均达标）':'✕ 综合评估结论：项目财务可行性未完全满足'}</h4>
-    <p>按《建设项目经济评价方法与参数》（第三版）财务评价口径测算：本项目全部投资税后财务净现值 <b>${f2(M.ind.ai.npv)} 万元</b>（要求 ≥ 0），内部收益率 <b>${pc(M.ind.ai.irr)}</b>（要求 ≥ ${pc(s.i0,0)}）；静态投资回收期 <b>${isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'计算期内未回收'}</b>（基准 ≤ ${s.ptBase} 年），动态投资回收期 <b>${isFinite(M.ind.ai.pd)?f2(M.ind.ai.pd)+' 年':'计算期内未回收'}</b>（基准 ≤ ${s.pdBase} 年）。资本金税后内部收益率 <b>${pc(M.ind.eq.irr)}</b>、净现值 <b>${f2(M.ind.eq.npv)} 万元</b>。${nyName}${s.caliber==='legacy'?'总投资收益率（税前）':'总投资收益率（EBIT/总投资）'}<b>${pc(M.roiPre)}</b>，盈亏平衡点（生产能力利用率）<b>${pc(M.bepNormal)}</b>。财务生存能力方面，运营期各年累计盈余资金最小值 <b>${f2(Math.min(...M.cumSurplusY))} 万元</b>${Math.min(...M.cumSurplusY)>=0?'，各年均为非负，资金链可持续':'，出现负值，存在资金缺口风险'}。</p>
-    <div class="std">判断依据：NPV ≥ 0；项目税后 IRR ≥ ${pc(s.i0,2)}，资本金税后 IRR ≥ ${pc(s.i0Equity??s.i0,2)}；静态回收期 ≤ ${s.ptBase} 年；动态回收期 ≤ ${s.pdBase} 年；累计盈余资金各年 ≥ 0；现行口径下，无相应债务时 ICR/DSCR 标为“不适用”，不参与达标判断。</div>
+    <p>按《建设项目经济评价方法与参数》（第三版）财务评价口径测算：本项目全部投资税后财务净现值 <b>${f2(M.ind.ai.npv)} 万元</b>（要求 ≥ 0），内部收益率 <b>${irrDisplay(M.ind.ai.irr,M.ind.ai.irrStatus)}</b>（要求 ≥ ${pc(s.i0,0)}）；静态投资回收期 <b>${isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'计算期内未回收'}</b>（${staticBase}），动态投资回收期 <b>${isFinite(M.ind.ai.pd)?f2(M.ind.ai.pd)+' 年':'计算期内未回收'}</b>（${dynamicBase}）。资本金税后内部收益率 <b>${irrDisplay(M.ind.eq.irr,M.ind.eq.irrStatus)}</b>、净现值 <b>${f2(M.ind.eq.npv)} 万元</b>。${nyName}${s.caliber==='legacy'?'总投资收益率（税前）':'总投资收益率（EBIT/总投资）'}<b>${pc(M.roiPre)}</b>，盈亏平衡点（生产能力利用率）<b>${pc(M.bepNormal)}</b>。财务生存能力方面，运营期各年累计盈余资金最小值 <b>${f2(Math.min(...M.cumSurplusY))} 万元</b>${Math.min(...M.cumSurplusY)>=0?'，各年均为非负，资金链可持续':'，出现负值，存在资金缺口风险'}。</p>
+    <div class="std">判断依据：NPV ≥ 0；项目税后 IRR ≥ ${pc(s.i0,2)}，资本金税后 IRR ≥ ${pc(s.i0Equity??s.i0,2)}；静态回收期 ${staticBase}；动态回收期 ${dynamicBase}；累计盈余资金各年 ≥ 0；现行口径下，无相应债务时 ICR/DSCR 标为“不适用”，不参与达标判断。</div>
   </div></div>`);
 
-  H.push(`<div class="rp-sec"><h3>第一次读报告：这些结果怎么理解？</h3><p class="rp-p">净现值 NPV 是未来净现金流按所选基准折算后与投入相比的净额。本次为 ${f2(M.ind.ai.npv)} 万元；${M.ind.ai.npv>=0?'在本次输入和折现基准下为非负。':'在本次输入和折现基准下为负，需复核收入、成本和投资假设。'}</p><p class="rp-p">内部收益率 IRR 表示使净现值为零的折现率。本次为 ${pc(M.ind.ai.irr)}，税后基准为 ${pc(s.i0)}。显示“—”可能是现金流无法在求解区间找到收益率，并不代表收益为零。</p><p class="rp-p">回收期衡量累计现金流何时收回投入。“未回收”表示在所设计算期内未收回，不能当作 0 年。指标达标仅针对当前参数和判断基准；默认参数、案例映射和待核政策应结合来源逐项复核。</p></div>`);
+  H.push(`<div class="rp-sec"><h3>第一次读报告：这些结果怎么理解？</h3><p class="rp-p">净现值 NPV 是未来净现金流按所选基准折算后与投入相比的净额。本次为 ${f2(M.ind.ai.npv)} 万元；${M.ind.ai.npv>=0?'在本次输入和折现基准下为非负。':'在本次输入和折现基准下为负，需复核收入、成本和投资假设。'}</p><p class="rp-p">内部收益率 IRR 表示使净现值为零的折现率。${M.ind.ai.irrStatus==='ok'?'本次为 '+pc(M.ind.ai.irr)+'，税后基准为 '+pc(s.i0):'本次待复核，'+irrDisplay(M.ind.ai.irr,M.ind.ai.irrStatus)}。</p><p class="rp-p">回收期衡量累计现金流何时收回投入。“未回收”表示在所设计算期内未收回，不能当作 0 年。指标达标仅针对当前参数和判断基准；默认参数、案例映射和待核政策应结合来源逐项复核。</p></div>`);
 
   /* ===== 编制说明 ===== */
   H.push(`<div class="rp-sec"><h3>编制说明与主要依据</h3>
@@ -1666,7 +1760,7 @@ function generate(){
       ?'融资前现金流量独立于融资方案。资本金现金流量计入各年应还本付息。产品单价含税，营业收入按不含税金额列报，详见附表 8。'
       :'融资前现金流量按原表口径将建设期利息计入建设投资，资本金现金流量仅计长期借款利息，增值税沿用历史差额公式，用于复现 2024 年 Excel 案例。'}建设期利息按「${INT_LBL[s.buildIntMode]}」计算。</p>
     <div class="rp-h3">（三）主要参数与数据来源</div>
-    <p class="rp-p">项目名称、建设地点、行业、计算期、生产负荷、工程费用、融资结构、折旧摊销年限、成本与价格、周转天数等参数由用户在参数录入页填写；参数录入页显示初始默认值。${s.caliber==='legacy'?'本报告为原表复现口径，默认税率 17%/4%/2% 仅用于与历史案例对照。':'当前增值税销项税率或简易征收率、城建税和教育附加按录入值测算。'}项目税前基准收益率为 ${pc(s.i0Pre??s.i0,2)}，项目税后为 ${pc(s.i0,2)}，资本金税后为 ${pc(s.i0Equity??s.i0,2)}。所得税按各年适用税率计算，亏损按当年零税额处理。基准静态回收期 ${s.ptBase} 年、动态回收期 ${s.pdBase} 年，均可在参数页调整。</p>
+    <p class="rp-p">项目名称、建设地点、行业、计算期、生产负荷、工程费用、融资结构、折旧摊销年限、成本与价格、周转天数等参数由用户在参数录入页填写；参数录入页显示初始默认值。${s.caliber==='legacy'?'本报告为原表复现口径，默认税率 17%/4%/2% 仅用于与历史案例对照。':'当前增值税销项税率或简易征收率、城建税和教育附加按录入值测算。'}项目税前基准收益率为 ${pc(s.i0Pre??s.i0,2)}，项目税后为 ${pc(s.i0,2)}，资本金税后为 ${pc(s.i0Equity??s.i0,2)}。${M.taxLossYears?'所得税模拟按独立纳税主体处理，期初待弥补亏损取零，以模型利润近似计税所得，按最早年度优先弥补以前五个年度的亏损后乘以适用税率。':'所得税按各年适用税率测算，亏损年度税额为零，采用亏损不结转的简化口径。'}静态回收期 ${staticBase}，动态回收期 ${dynamicBase}。</p>
     ${s.caseSource?`<p class="rp-p">案例数据来源：${escapeHtml(s.caseSource)}</p>`:''}
     <div class="rp-h3">（四）主要编制依据</div>
     ${basisTableHtml()}
@@ -1735,8 +1829,8 @@ function generate(){
   H.push(table('附表 6　无形及其他资产摊销估算表（单位：万元）',
     thRow(opCols,'项目'),
     [
-      tr('无形资产（专利及技术，原值 '+f2(M.patent)+'）摊销',patentAmY),
-      tr('开办费（原值 '+f2(M.startup)+'）摊销',startupAmY),
+      tr('无形资产（专利及技术，原值 '+f2(M.patent)+'）摊销',M.patentAmY),
+      tr('开办费（原值 '+f2(M.startup)+'）摊销',M.startupAmY),
       tr('摊销费合计',M.amortY,{hl:true}),
       tr('无形及其他资产净值',M.iaNet),
     ],
@@ -1749,7 +1843,7 @@ function generate(){
   H.push(table('附表 7　总成本费用估算表（单位：万元）',
     thRow(opCols,'项目'),
     [
-      tr('生产负荷',s.load.map(l=>pc(l,0))),
+      tr('生产负荷',s.load,{percentDigits:0}),
       tr('一、原材料',M.matY),
       tr('二、燃料及动力',M.fuelY),
       tr('三、工资及福利费',M.wagY),
@@ -1832,7 +1926,7 @@ function generate(){
       tr('利息支出合计',M.intTotalY,{hl:true}),
     ],
     (s.repayMethod==='equalInstallment'
-      ?`投产期初借款本息和 ${f2(M.ltP0)} 万元，按等额本息在 ${M.nRep} 年内偿还，每期偿还额 ${f2(M.annuity)} 万元（A＝P·r·(1+r)^n/((1+r)^n−1)）。`
+      ?`投产期初借款本息和 ${f2(M.ltP0)} 万元，按等额本息在 ${M.nRep} 年内偿还，每期偿还额 ${f2(M.annuity)} 万元（${s.ltRate===0?'零利率时，本金均分至各期':'A＝P·r·(1+r)^n/((1+r)^n−1)'}）。`
       :`投产期初借款本息和 ${f2(M.ltP0)} 万元，按等额本金在 ${M.nRep} 年内偿还，每年偿还本金 ${f2(M.ltP0/M.nRep)} 万元，利息按年初余额计。`)+
     `　流动资金借款按流动资金需求的 ${pc(s.wcLoanRatio,0)}、利率 ${pc(s.wcLoanRate,2)} 计息。`));
   H.push(insightBlock(INS.repayment));
@@ -1847,7 +1941,12 @@ function generate(){
       tr('税金及附加',M.taxSurY),
       tr('总成本费用',M.totCostY),
       tr('利润总额',M.profitY,{hl:true}),
-      tr('适用所得税率',M.incomeTaxRates.map(v=>pc(v,2))),
+      tr('适用所得税率',M.incomeTaxRates,{percentDigits:2}),
+      ...(M.taxLossYears?[
+        tr('本年弥补以前年度亏损',M.equityTax.used),
+        tr('模拟应纳税所得额',M.equityTax.taxable),
+        tr('年末待弥补亏损余额',M.equityTax.remaining),
+      ]:[]),
       tr('所得税',M.incTaxY),
       tr('税后利润（净利润）',M.netProfitY,{hl:true}),
       tr('盈余公积金（'+pc(s.surplusR,0)+'）',M.surplusY),
@@ -1855,6 +1954,12 @@ function generate(){
       tr('未分配利润',M.undistY),
       tr('累计未分配利润',M.cumUndistY),
     ]));
+  if(M.taxLossYears)H.push(table('融资前调整所得税测算（单位：万元）',thRow(opCols,'项目'),[
+    tr('本年弥补以前年度亏损',M.aiTax.used),
+    tr('模拟应纳税所得额',M.aiTax.taxable),
+    tr('年末待弥补亏损余额',M.aiTax.remaining),
+    tr('调整所得税',M.aiTaxY,{hl:true}),
+  ],'融资前调整所得税和损益表所得税分别跟踪亏损。调整所得税进入项目投资现金流量表。'));
   H.push(insightBlock(INS.profit));
   H.push('</div>');
   return finishReport(H,{s,M,J,A,INS,nB,nO,P,opCols,pCols,bCols,yLblOp,dcf,cuma,revP,opcP,taxP,incP,repayP,ltIntP,wcIncP,capWcP,fundP,capBP,salvP,wcRecP,phaseP,bsGap,at,aiOpcP,aiTaxP,vatCreditP});
@@ -1866,10 +1971,13 @@ function generate(){
 function finishReport(H,ctx){
   const {s,M,J,A,INS,nB,nO,P,opCols,pCols,yLblOp,dcf,cuma,revP,opcP,taxP,incP,repayP,ltIntP,wcIncP,capWcP,fundP,capBP,salvP,wcRecP,phaseP,bsGap,at,aiOpcP,aiTaxP,vatCreditP}=ctx;
   const i0=s.i0;
-  const invP=Array.from({length:P},(_,t)=>t<nB?M.invY[t]:0);
+  const invP=at(M.invY,M.buildStart);
   const wcIntP=Array.from({length:P},(_,t)=>(t>=nB+1&&t-nB-1<nO)?M.wcIntY[t-nB-1]:0);
-  const wcRepayP=at(M.wcEarlyRepayY,nB);
-  wcRepayP[P-1]=M.wcFinalRepay;
+  const wcRepayP=at(M.wcEarlyRepayY,M.workingStart);
+  wcRepayP[P-1]+=M.wcFinalRepay;
+  const timingNote=M.yearEnd
+    ?'时点约定：建设投资、运营收支和流动资金变动均归集到发生当年年末。第 0 年为折现基点，第 1 年末现金流折现 1 期。'
+    :'时点约定：建设投资和流动资金变动在各年年初入账，运营收支在年末入账。第 0 年为建设期首年年初。';
   const aiSalvP=z0(P),aiWcRecP=z0(P);
   aiSalvP[P-1]=M.aiSalvageFA;
   aiWcRecP[P-1]=M.aiWcRecover;
@@ -1899,13 +2007,13 @@ function finishReport(H,ctx){
       tr('七、所得税前净现金流量',M.aiCfPre),
       tr('八、累计所得税前净现金流量',M.aiCumPre),
     ],
-    '时点约定：建设投资发生在建设期各年（第 0 年起）；流动资金增额在其需求年度的前一时点投入（即第 '+nB+' 年时点投入第一年流动资金）；运营期现金流量发生在当年年末。'+
+    timingNote+
     (s.caliber==='legacy'
       ?'本表按原表口径将建设期利息计入建设投资。'
       :'融资前折旧、经营成本、流动资金和资产余值按不含建设期利息的口径计算。调整所得税以融资前息税前利润估算。')));
   H.push(`<div class="klist">
     <div class="kitem"><span>财务净现值 NPV（税后）</span><b>${f2(M.ind.ai.npv)} 万元</b></div>
-    <div class="kitem"><span>内部收益率 IRR（税后）</span><b>${pc(M.ind.ai.irr)}</b></div>
+    <div class="kitem"><span>内部收益率 IRR（税后）</span><b>${irrDisplay(M.ind.ai.irr,M.ind.ai.irrStatus)}</b></div>
     <div class="kitem"><span>静态回收期（税后，含建设期）</span><b>${isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'未回收'}</b></div>
     <div class="kitem"><span>动态回收期（税后，含建设期）</span><b>${isFinite(M.ind.ai.pd)?f2(M.ind.ai.pd)+' 年':'未回收'}</b></div>
     <div class="kitem"><span>NPV（税前，基准 ${pc(s.i0Pre??s.i0,2)}）</span><b>${f2(M.ind.ai.npvPre)} 万元</b></div>
@@ -1948,12 +2056,12 @@ function finishReport(H,ctx){
       tr('五、折现净现金流量（资本金基准 '+pc(equityRate,2)+'）',dcfEq),
       tr('六、累计折现净现金流量',cuma(dcfEq)),
     ],
-    (s.caliber==='legacy'
+    timingNote+(s.caliber==='legacy'
       ?'原表口径：现金流出仅含长期借款利息，流动资金借款利息通过所得税前扣除间接反映，期末未计流动资金借款本金偿还。'
       :'现行口径：现金流出含长期借款本息、流动资金借款利息及期末流动资金借款本金偿还；回收流动资金按全额计入，同时偿还相应借款本金。')));
   H.push(`<div class="klist">
     <div class="kitem"><span>资本金 NPV（税后）</span><b>${f2(M.ind.eq.npv)} 万元</b></div>
-    <div class="kitem"><span>资本金 IRR（税后）</span><b>${pc(M.ind.eq.irr)}</b></div>
+    <div class="kitem"><span>资本金 IRR（税后）</span><b>${irrDisplay(M.ind.eq.irr,M.ind.eq.irrStatus)}</b></div>
     <div class="kitem"><span>资本金静态回收期</span><b>${isFinite(M.ind.eq.pt)?f2(M.ind.eq.pt)+' 年':'未回收'}</b></div>
     <div class="kitem"><span>资本金动态回收期</span><b>${isFinite(M.ind.eq.pd)?f2(M.ind.eq.pd)+' 年':'未回收'}</b></div>
   </div>
@@ -2010,7 +2118,7 @@ function finishReport(H,ctx){
       tr('　　盈余公积金',M.bs.map(b=>b.eqSurplus)),
       tr('　　公益金',M.bs.map(b=>b.eqWelfare)),
       tr('　　累计未分配利润',M.bs.map(b=>b.cumUndist)),
-      tr('资产负债率',M.bs.map(b=>pc(b.debtRatio,1))),
+      tr('资产负债率',M.bs.map(b=>b.debtRatio),{percentDigits:1}),
       tr('流动比率',M.bs.map(b=>isFinite(b.currentRatio)?f2(b.currentRatio):'—')),
       tr('速动比率',M.bs.map(b=>isFinite(b.quickRatio)?f2(b.quickRatio):'—')),
     ],
@@ -2025,11 +2133,9 @@ function finishReport(H,ctx){
     [
       `<tr><td class="l">项目总投资</td><td>${f2(M.totalInv)} 万元</td><td>—</td><td>—</td></tr>`,
       `<tr><td class="l">全部投资 NPV（税后）</td><td>${f2(M.ind.ai.npv)} 万元</td><td>≥ 0</td><td class="${M.ind.ai.npv>=0?'ok':'bad'}">${M.ind.ai.npv>=0?'✓ 达标':'✕ 未达标'}</td></tr>`,
-      `<tr><td class="l">全部投资 IRR（税后）</td><td>${pc(M.ind.ai.irr)}</td><td>≥ ${pc(i0,0)}</td><td class="${M.ind.ai.irr>=i0?'ok':'bad'}">${M.ind.ai.irr>=i0?'✓ 达标':'✕ 未达标'}</td></tr>`,
-      `<tr><td class="l">全部投资静态回收期（税后）</td><td>${isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'未回收'}</td><td>≤ ${s.ptBase} 年</td><td class="${M.ind.ai.pt<=s.ptBase?'ok':'bad'}">${M.ind.ai.pt<=s.ptBase?'✓ 达标':'✕ 未达标'}</td></tr>`,
-      `<tr><td class="l">全部投资动态回收期（税后）</td><td>${isFinite(M.ind.ai.pd)?f2(M.ind.ai.pd)+' 年':'未回收'}</td><td>≤ ${s.pdBase} 年</td><td class="${M.ind.ai.pd<=s.pdBase?'ok':'bad'}">${M.ind.ai.pd<=s.pdBase?'✓ 达标':'✕ 未达标'}</td></tr>`,
+      ...J.items.filter(item=>['irrAi','irrEq','ptAi','pdAi'].includes(item.key)).map(item=>
+        `<tr><td class="l">${item.label}</td><td>${item.disp}</td><td>${item.base}</td><td class="${item.pass?'ok':'bad'}">${judgmentLabel(item)}</td></tr>`),
       `<tr><td class="l">资本金 NPV（税后）</td><td>${f2(M.ind.eq.npv)} 万元</td><td>≥ 0</td><td class="${M.ind.eq.npv>=0?'ok':'bad'}">${M.ind.eq.npv>=0?'✓ 达标':'✕ 未达标'}</td></tr>`,
-      `<tr><td class="l">资本金 IRR（税后）</td><td>${pc(M.ind.eq.irr)}</td><td>≥ ${pc(equityRate,2)}</td><td class="${M.ind.eq.irr>=equityRate?'ok':'bad'}">${M.ind.eq.irr>=equityRate?'✓ 达标':'✕ 未达标'}</td></tr>`,
       `<tr><td class="l">${s.caliber==='legacy'?'总投资收益率（利润总额/总投资，正常年）':'总投资收益率（EBIT/总投资，正常年）'}</td><td>${pc(M.roiPre)}</td><td>—</td><td>—</td></tr>`,
       `<tr><td class="l">资本金净利润率（正常年）</td><td>${pc(M.roeNormal)}</td><td>—</td><td>—</td></tr>`,
       `<tr><td class="l">盈亏平衡点（生产能力利用率，正常年）</td><td>${pc(M.bepNormal)}</td><td>—</td><td>—</td></tr>`,
@@ -2041,7 +2147,7 @@ function finishReport(H,ctx){
     [
       tr('利息备付率 ICR',M.icrY.map(v=>isFinite(v)?f2(v):'不适用')),
       tr('偿债备付率 DSCR',M.dscrY.map(v=>isFinite(v)?f2(v):'不适用')),
-      tr('资产负债率',M.bs.map(b=>pc(b.debtRatio,1))),
+      tr('资产负债率',M.bs.map(b=>b.debtRatio),{percentDigits:1}),
     ],
     'ICR＝息税前利润/利息支出；DSCR＝(净利润＋折旧＋摊销＋利息)/应还本付息额。借款偿还期内最低 ICR＝'+f2(Math.min(...fint(M.icrY)))+'，最低 DSCR＝'+f2(Math.min(...fint(M.dscrY)))+'。没有应付利息或应还本息的年份，对应指标不适用。'));
   H.push(`<div class="chart" id="chDebt"></div><p class="figcap">图 4　偿债能力与资产负债率</p>`);
@@ -2055,7 +2161,7 @@ function finishReport(H,ctx){
     [
       tr('固定成本',M.fixCostY),
       tr(M.isCurrent?'按设计产能折算的贡献额':'营业收入−税金−可变成本',M.bepContributionY),
-      tr('盈亏平衡点 BEP',M.bepY.map(v=>isFinite(v)?pc(v,1):'—'),{hl:true}),
+      tr('盈亏平衡点 BEP',M.bepY,{hl:true,percentDigits:1}),
     ],
     (M.isCurrent?'按该年单位变动成本和附加线性折算至设计产能，BEP＝固定成本 ÷ 满产贡献额。':'原表按该年收入和成本估算保本比例。')+
     (isFinite(M.bepNormal)?'正常年（'+yLblOp(M.normalY)+'）BEP＝'+pc(M.bepNormal,1)+'，对应保本产量 '+f2(M.bepQtyNormal)+' 吨、营业收入 '+f2(M.bepRevNormal)+' 万元。':'该年无正贡献额，无法得出保本点。')));
@@ -2115,12 +2221,15 @@ function finishReport(H,ctx){
 
   /* ===== 十八、结论与建议 ===== */
   H.push(`<div class="rp-sec"><h3>十八、结论与建议</h3>`);
-  const failKeys=new Set(J.items.filter(i=>i.pass===false).map(i=>i.key));
+  const failKeys=new Set(J.items.filter(i=>i.pass===false&&!i.review).map(i=>i.key));
+  const reviewCount=J.items.filter(i=>i.review).length;
   const passCount=J.items.filter(i=>i.pass===true).length, naCount=J.items.filter(i=>i.pass===null).length;
   const recs=[];
   if(failKeys.has('ptAi')||failKeys.has('pdAi'))recs.push('投资回收期未达基准：建议优化建设期与投资节奏、提高早期生产负荷、压缩非生产性投资，或复核基准回收期取值是否符合行业惯例。');
   if(failKeys.has('npvAi')||failKeys.has('irrAi'))recs.push('全部投资盈利指标未达基准：建议复核产品售价、单位成本、达产负荷与投资规模，必要时调整产品方案或分期建设。');
   if(failKeys.has('irrEq')||failKeys.has('npvEq'))recs.push('资本金收益未达基准：建议调整资本金比例、借款利率、还款期限或融资结构，降低财务费用。');
+  if(J.items.some(item=>item.review&&item.key.startsWith('irr')))recs.push('有内部收益率指标待复核。请核对各期现金流的符号，并结合对应基准下的净现值判断。');
+  if(s.ptBase==null||s.pdBase==null)recs.push('回收期评价基准待确认，报告保留测算年数供对照。');
   if(failKeys.has('fsurv'))recs.push('财务生存能力存在缺口：建议补充资本金、压缩流动资金占用、延长借款期限或调整还款计划。');
   const icrFin=M.icrY.filter(isFinite),dscrFin=M.dscrY.filter(isFinite);
   if(icrFin.length&&Math.min(...icrFin)<1)recs.push('利息备付率低于 1，存在付息压力：建议提高盈利水平或降低债务规模。');
@@ -2128,7 +2237,7 @@ function finishReport(H,ctx){
   if(!recs.length)recs.push('各项适用财务指标均达到基准要求（标注“不适用”的指标不参与判断）。建议在实施阶段重点控制投资超支、成本和售价波动，保持融资结构稳定。');
   H.push(`<div class="concl ${J.passAll?'ok':'bad'}">
     <h4>${J.passAll?'✓ 综合结论：项目财务可行（适用指标均达标）':'✕ 综合结论：项目财务可行性未完全满足'}</h4>
-    <p>本报告依据《建设项目经济评价方法与参数》（第三版）测算：全部投资税后 NPV <b>${f2(M.ind.ai.npv)} 万元</b>、IRR <b>${pc(M.ind.ai.irr)}</b>；资本金税后 IRR <b>${pc(M.ind.eq.irr)}</b>；静态/动态回收期分别为 <b>${isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'未回收'}</b> 和 <b>${isFinite(M.ind.ai.pd)?f2(M.ind.ai.pd)+' 年':'未回收'}</b>；正常年总投资收益率 <b>${pc(M.roiPre)}</b>，盈亏平衡点 <b>${pc(M.bepNormal)}</b>。${J.passAll?`${passCount} 项适用判断指标全部达标。`:'存在 '+failKeys.size+' 项判断指标未达标，需在决策前重点复核。'}${naCount?`另有 ${naCount} 项指标因无相应债务而标注“不适用”，不参与达标判断。`:''}</p>
+    <p>本报告依据《建设项目经济评价方法与参数》（第三版）测算：全部投资税后 NPV <b>${f2(M.ind.ai.npv)} 万元</b>、IRR <b>${irrDisplay(M.ind.ai.irr,M.ind.ai.irrStatus)}</b>；资本金税后 IRR <b>${irrDisplay(M.ind.eq.irr,M.ind.eq.irrStatus)}</b>；静态/动态回收期分别为 <b>${isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'未回收'}</b> 和 <b>${isFinite(M.ind.ai.pd)?f2(M.ind.ai.pd)+' 年':'未回收'}</b>；正常年总投资收益率 <b>${pc(M.roiPre)}</b>，盈亏平衡点 <b>${pc(M.bepNormal)}</b>。${J.passAll?`${passCount} 项适用判断指标全部达标。`:failKeys.size+' 项判断指标未达标，'+reviewCount+' 项待复核。'}${naCount?`另有 ${naCount} 项指标因无相应债务而标注“不适用”，不参与达标判断。`:''}</p>
     <div class="std">结论仅基于本报告所列参数与口径；参数变化将直接影响结论，使用前请复核。综合结论以适用判断指标为准；“不适用”不视为达标。</div>
   </div>`);
   H.push(`<div class="rp-h3">建议</div>${recs.map((r,i)=>`<p class="rp-p">${i+1}. ${r}</p>`).join('')}`);
@@ -2365,13 +2474,15 @@ function initSensLab(s,baseM){
     const npv=cur.ind.ai.npv,irr=cur.ind.ai.irr,pt=cur.ind.ai.pt,eqIrr=cur.ind.eq.irr;
     setOut('sensNpv',f2(npv)+' 万元',npv>=base?'pos':'neg');
     setOut('sensIrr',pc(irr),irr>=s.i0?'pos':'neg');
-    setOut('sensPt',isFinite(pt)?f2(pt)+' 年':'未回收',isFinite(pt)&&pt<=s.ptBase?'pos':'neg');
+    setOut('sensPt',isFinite(pt)?f2(pt)+' 年':'未回收',s.ptBase==null?'':isFinite(pt)&&pt<=s.ptBase?'pos':'neg');
     setOut('sensEqIrr',pc(eqIrr),eqIrr>=(s.i0Equity??s.i0)?'pos':'neg');
     const dN=npv-base,dI=irr-baseIrr;
     const note=document.getElementById('sensNote');
     if(note){
       const npvTxt=Math.abs(dN)<0.005?'NPV 与基准情景持平':`NPV 较基准情景 ${dN>0?'增加':'减少'} ${f2(Math.abs(dN))} 万元`;
-      const irrTxt=Math.abs(dI)<0.00005?`IRR ${pc(irr)}，与基准情景持平`:`IRR ${pc(irr)}，较基准情景 ${dI>0?'上升':'下降'} ${Math.abs(dI*100).toFixed(2)} 个百分点`;
+      const irrTxt=!Number.isFinite(irr)?`本情景 IRR：${irrDisplay(irr,cur.ind.ai.irrStatus)}`:
+        !Number.isFinite(baseIrr)?`本情景 IRR ${pc(irr)}，基准情景无法确定 IRR`:
+        Math.abs(dI)<0.00005?`IRR ${pc(irr)}，与基准情景持平`:`IRR ${pc(irr)}，较基准情景 ${dI>0?'上升':'下降'} ${Math.abs(dI*100).toFixed(2)} 个百分点`;
       note.textContent=`当前情景：建设投资 ${vals[0]>=0?'+':''}${vals[0]}%、经营成本 ${vals[1]>=0?'+':''}${vals[1]}%、营业收入 ${vals[2]>=0?'+':''}${vals[2]}%；${npvTxt}，${irrTxt}（项目税后基准 ${pc(s.i0,2)}，资本金基准 ${pc(s.i0Equity??s.i0,2)}）。`;
     }
     const el=document.getElementById('chSensLive');
@@ -2408,6 +2519,7 @@ function refreshCmpSelects(){
 const CMP_ROWS=[
   {l:'计算期',get:(s,M)=>s.buildYears+' 年建设 + '+s.opYears+' 年运营'},
   {l:'计算口径',get:(s,M)=>CAL_LBL[s.caliber]||'—'},
+  {l:'建设投资及流动资金时点',get:(s,M)=>M.yearEnd?'各年年末归集':'各年年初投入'},
   {l:'项目总投资（万元）',get:(s,M)=>f2(M.totalInv)},
   {l:'全部投资 NPV（税后，万元）',get:(s,M)=>M.ind.ai.npv,dir:'high',fmt:v=>f2(v)},
   {l:'全部投资 IRR（税后）',get:(s,M)=>M.ind.ai.irr,dir:'high',fmt:v=>pc(v)},
@@ -2428,7 +2540,9 @@ function buildCompare(){
   if(!A||!B){root.innerHTML='<p class="rp-note">请先在「录入参数」页保存至少一个方案，或选择「当前参数」进行对比。</p>';return;}
   const error=modelInputError(A.data)||modelInputError(B.data);
   if(error){root.textContent=error;return;}
-  const MA=computeModel(A.data),MB=computeModel(B.data);
+  let MA,MB;
+  try{MA=computeModel(A.data);MB=computeModel(B.data);}
+  catch(error){if(!(error instanceof RangeError))throw error;root.textContent=error.message;return;}
   const JA=judge(A.data,MA),JB=judge(B.data,MB);
   const passN=J=>J.items.filter(i=>i.pass).length;
   const applicableN=J=>J.items.filter(i=>i.pass!==null).length;
@@ -2528,15 +2642,18 @@ function buildQuiz(){
   if(error){inputFailure();return;}
   normalizeState(state);
   const s=state;
-  const M=computeModel(s,{inv:1});
+  let M,mRev,mInv;
+  try{
+    M=computeModel(s,{inv:1});
+    mRev=computeModel(s,{rev:0.9});
+    mInv=computeModel(s,{inv:1.1});
+  }catch(error){if(!(error instanceof RangeError))throw error;showIssue(error.message);return;}
   const qs=[];
   if(isFinite(M.ind.ai.npv))qs.push(quizNumQ(`本项目全部投资税后财务净现值（i₀=${pc(s.i0,0)}）约为？`,M.ind.ai.npv,v=>f2(v),`NPV = Σ CFt/(1+${pc(s.i0,0)})^t = ${f2(M.ind.ai.npv)} 万元。`));
   if(isFinite(M.ind.ai.irr))qs.push(quizNumQ('本项目全部投资税后内部收益率约为？',M.ind.ai.irr,v=>pc(v,2),`使 NPV=0 的折现率，经迭代求解为 ${pc(M.ind.ai.irr)}。`));
   if(isFinite(M.ind.ai.pt))qs.push(quizNumQ('全部投资静态回收期（含建设期）约为？',M.ind.ai.pt,v=>f2(v)+' 年',`累计净现金流量转正的时点，含 ${s.buildYears} 年建设期，Pt=${f2(M.ind.ai.pt)} 年。`));
-  const mRev=computeModel(s,{rev:0.9});
   if(isFinite(mRev.ind.ai.npv))qs.push(quizNumQ('若营业收入下降 10%、其他条件不变，全部投资 NPV 约为？',mRev.ind.ai.npv,v=>f2(v),`营业收入×0.9 后重算，NPV=${f2(mRev.ind.ai.npv)} 万元；较基准减少 ${f2(M.ind.ai.npv-mRev.ind.ai.npv)} 万元。`));
-  const mInv=computeModel(s,{inv:1.1});
-  if(isFinite(mInv.ind.ai.irr))qs.push(quizNumQ('若建设投资上升 10%、其他条件不变，全部投资 IRR 约为？',mInv.ind.ai.irr,v=>pc(v,2),`建设投资×1.1 后重算，IRR=${pc(mInv.ind.ai.irr)}；较基准 ${((mInv.ind.ai.irr-M.ind.ai.irr)*100).toFixed(2)} 个百分点。`));
+  if(isFinite(mInv.ind.ai.irr)&&isFinite(M.ind.ai.irr))qs.push(quizNumQ('若建设投资上升 10%、其他条件不变，全部投资 IRR 约为？',mInv.ind.ai.irr,v=>pc(v,2),`建设投资×1.1 后重算，IRR=${pc(mInv.ind.ai.irr)}；较基准 ${((mInv.ind.ai.irr-M.ind.ai.irr)*100).toFixed(2)} 个百分点。`));
   if(isFinite(M.bepNormal))qs.push(quizNumQ('正常年盈亏平衡点（生产能力利用率）约为？',M.bepNormal,v=>pc(v,1),`BEP=固定成本÷${M.isCurrent?'满产贡献额':'该年贡献额'}=${pc(M.bepNormal,1)}。`));
   qs.push(makeQ('按《建设项目经济评价方法与参数》，项目资本金现金流量表的现金流出应包括？',
     '借款本金偿还、全部借款利息、经营成本、税金及附加和所得税',
@@ -2604,7 +2721,14 @@ function fileStem(s=lastReportState){
 function ensureReport(){
   const error=modelInputError(state);
   if(error){inputFailure();return false;}
-  if(!lastM||JSON.stringify(normalizeState(clone(state)))!==JSON.stringify(lastReportState)){try{return Boolean(generate());}catch(e){console.error(e);showIssue('报告生成失败，输入已保留。请下载备份并反馈操作步骤。');return false;}}
+  if(!lastM||JSON.stringify(normalizeState(clone(state)))!==JSON.stringify(lastReportState)){
+    try{return Boolean(generate());}
+    catch(error){
+      if(!(error instanceof RangeError))console.error(error);
+      showIssue(error instanceof RangeError?error.message:'报告生成失败，输入已保留。请下载备份并反馈操作步骤。');
+      return false;
+    }
+  }
   return true;
 }
 function exportExcel(){
@@ -2613,9 +2737,13 @@ function exportExcel(){
   const s=lastReportState,M=lastM,J=judge(s,M);
   const wb=XLSX.utils.book_new();
   const used={};
-  const numOrText=t=>{
-    const n=parseFloat(t.replace(/[,%\s万元]/g,''));
-    return (t!==''&&!isNaN(n)&&/^-?[\d,.]+$/.test(t.replace(/[%\s万元]/g,'')))?n:t;
+  const spreadsheetCell=(td)=>{
+    const text=td.textContent.trim();
+    if(td.dataset.exportNumber!==undefined)return {t:'n',v:Number(td.dataset.exportNumber),z:td.dataset.exportPercent?'0.00%':'#,##0.00'};
+    const n=text.replace(/,/g,'');
+    if(/^-?\d+(\.\d+)?%$/.test(n))return {t:'n',v:Number(n.slice(0,-1))/100,z:'0.00%'};
+    if(/^-?\d+(\.\d+)?$/.test(n))return Number(n);
+    return text;
   };
   const addSheet=(nm,rows,widths)=>{
     nm=nm.replace(/[\\/?*\[\]:]/g,' ').trim().slice(0,31)||'表';
@@ -2644,8 +2772,8 @@ function exportExcel(){
     [],
     ['指标','数值','单位','判断标准','评价'],
   ];
-  J.items.forEach(it=>head.push([it.label,it.disp,it.unit||'',it.base,it.pass===null?'不适用':it.pass?'达标':'未达标']));
-  head.push([],['综合结论',J.passAll?'财务可行（适用指标均达标）':'财务可行性未完全满足（存在未达标指标）']);
+  J.items.forEach(it=>head.push([it.label,it.disp,it.unit||'',it.base,judgmentLabel(it)]));
+  head.push([],['综合结论',J.passAll?'财务可行（适用指标均达标）':'财务可行性未完全满足']);
   head.push([],['总投资',f2(M.totalInv),'万元','',''],['资本金合计',f2(M.capTotal),'万元','',''],
     ['总投资收益率（正常年）',pc(M.roiPre),'','',''],['盈亏平衡点（正常年）',pc(M.bepNormal),'','','']);
   addSheet('评估结论',head,[34,30,8,22,10,14,10,16]);
@@ -2660,6 +2788,7 @@ function exportExcel(){
       paramRows.push([sec.title.replace(/（.*/,''),it.l,v==null?'':String(v),it.u||'',it.txt?'文本':'']);
     });
     if(sec.dyn==='load')s.load.forEach((v,i)=>paramRows.push([sec.title,'生产负荷（运营期第 '+(i+1)+' 年）',pc(v,0),'','']));
+    if(sec.dyn==='incomeTaxRates')s.incomeTaxRates.forEach((v,i)=>paramRows.push([sec.title,'运营期第 '+(i+1)+' 年所得税率',v==null?'沿用统一税率':pc(v,2),'','']));
     if(sec.dyn==='split'){
       for(let i=0;i<s.buildYears;i++){
         paramRows.push([sec.title,'第 '+(i+1)+' 年建设投资占比',pc(s.invSplit[i],0),'','']);
@@ -2732,7 +2861,7 @@ function exportExcel(){
   const tables=document.querySelectorAll('#reportRoot table.rtable, #reportRoot table.cmp');
   tables.forEach((tb,i)=>{
     const cap=tb.querySelector('caption')?.textContent||('表'+(i+1));
-    const rows=[...tb.querySelectorAll('tr')].map(tr=>[...tr.children].map(td=>numOrText(td.textContent.trim())));
+    const rows=[...tb.querySelectorAll('tr')].map(tr=>[...tr.children].map(spreadsheetCell));
     const w=[26,...new Array(rows[0]?rows[0].length-1:5).fill(12)];
     addSheet(cap,rows,w);
   });
@@ -3131,8 +3260,8 @@ function calcAppendix(s,M){
 
   /* 1 建设投资 */
   let h=`<div class="calc"><h4><span class="no">01</span>建设投资（附表 1）</h4>`;
-  M.eng.forEach(e=>{
-    const it=s.engItems.find(x=>x.name===e.name)||{};
+  M.eng.forEach((e,i)=>{
+    const it=s.engItems[i];
     h+=fx(escapeHtml(e.name)+' · 建筑工程费',`${it.qty} m² × ${it.price} 元/m² ÷ 10,000 = <b>${f2(e.build)} 万元</b>`);
     h+=fx(escapeHtml(e.name)+' · 安装工程费',`${f2(e.equip)} × (1 − ${pc(s.freightRate,0)}) × ${pc(s.instRate,0)} = <b>${f2(e.inst)} 万元</b>`);
   });
@@ -3157,14 +3286,14 @@ function calcAppendix(s,M){
   /* 3 折旧摊销 */
   h=`<div class="calc"><h4><span class="no">03</span>折旧与摊销（附表 5、6）</h4>`;
   h+=fx('建筑工程原值',`工程建筑费 ${f2(M.gBuild)} + 预备费 ${f2(M.rsv)} + 建设期利息 ${f2(M.buildIntTotal)} = <b>${f2(M.fa1_0)} 万元</b>`);
-  h+=fx('建筑工程年折旧',`${f2(M.fa1_0)} × (1 − ${pc(s.salvageRate,0)}) ÷ ${s.depYears} 年 = <b>${f2(M.dep1Y[0])} 万元/年</b>（前 ${Math.min(s.depYears,nO)} 个运营年）`);
+  h+=fx('建筑工程年折旧',`${f2(M.fa1_0)} × (1 − ${pc(s.salvageRate,0)}) ÷ ${s.depYears} 年 = <b>${f2(M.fa1_0*(1-s.salvageRate)/s.depYears)} 万元/整年</b>`);
   h+=fx('设备工程原值',`设备 ${f2(M.gEquip)} + 安装 ${f2(M.gInst)} = <b>${f2(M.fa2_0)} 万元</b>`);
-  h+=fx('设备工程年折旧',`${f2(M.fa2_0)} × (1 − ${pc(s.salvageRate,0)}) ÷ ${s.depYears} 年 = <b>${f2(M.dep2Y[0])} 万元/年</b>`);
-  h+=fx('土地征用费年折旧',`${f2(M.fa3_0)} ÷ ${s.landDepYears} 年 = <b>${f2(M.dep3Y[0])} 万元/年</b>（无残值）`);
-  h+=fx('折旧费合计（折旧期内）',`${f2(M.dep1Y[0])} + ${f2(M.dep2Y[0])} + ${f2(M.dep3Y[0])} = <b>${f2(M.depTotY[0])} 万元/年</b>`,1);
+  h+=fx('设备工程年折旧',`${f2(M.fa2_0)} × (1 − ${pc(s.salvageRate,0)}) ÷ ${s.depYears} 年 = <b>${f2(M.fa2_0*(1-s.salvageRate)/s.depYears)} 万元/整年</b>`);
+  h+=fx('土地征用费年折旧',`${f2(M.fa3_0)} ÷ ${s.landDepYears} 年 = <b>${f2(M.fa3_0/s.landDepYears)} 万元/整年</b>（无残值）`);
+  h+=fx('首年折旧费合计',`${f2(M.dep1Y[0])} + ${f2(M.dep2Y[0])} + ${f2(M.dep3Y[0])} = <b>${f2(M.depTotY[0])} 万元</b>`,1);
   h+=fx('专利及技术年摊销',`${f2(M.patent)} ÷ ${s.patentAmortYears} 年 = <b>${f2(M.amPatent)} 万元/年</b>`);
   h+=fx('开办费年摊销',`${f2(M.startup)} ÷ ${s.startupAmortYears} 年 = <b>${f2(M.amStartup)} 万元/年</b>`);
-  h+=`<div class="note">折旧/摊销年限届满后，对应年折旧（摊销）额为 0；修理费以「当年折旧费」为基数，随之变化。</div></div>`;B.push(h);
+  h+=`<div class="note">折旧或摊销不足整年的按剩余年限折算，届满后对应费用为 0。修理费以当年折旧费为基数。</div></div>`;B.push(h);
 
   /* 4 经营成本（第1个运营年） */
   const y0=0,l0=s.load[0];
@@ -3208,7 +3337,8 @@ function calcAppendix(s,M){
   h=`<div class="calc"><h4><span class="no">07</span>借款还本付息（附表 3，${REPAY_LBL[s.repayMethod]}）</h4>`;
   h+=fx('投产期初借款本息和',`各年借款 ${M.loanY.map(v=>f2(v)).join(' + ')} + 建设期利息 ${f2(M.buildIntTotal)} = <b>${f2(M.ltP0)} 万元</b>`);
   if(s.repayMethod==='equalInstallment'){
-    h+=fx('每期偿还额（年金）',`A = ${f2(M.ltP0)} × ${pc(s.ltRate,2)} × (1+${pc(s.ltRate,2)})^${M.nRep} ÷ [(1+${pc(s.ltRate,2)})^${M.nRep} − 1] = <b>${f2(M.annuity)} 万元</b>`,1);
+    const term=s.ltRate===0?`${f2(M.ltP0)} ÷ ${M.nRep}`:`${f2(M.ltP0)} × ${pc(s.ltRate,2)} × (1+${pc(s.ltRate,2)})^${M.nRep} ÷ [(1+${pc(s.ltRate,2)})^${M.nRep} − 1]`;
+    h+=fx('每期偿还额（年金）',`A = ${term} = <b>${f2(M.annuity)} 万元</b>`,1);
   }else{
     h+=fx('每年偿还本金',`${f2(M.ltP0)} ÷ ${M.nRep} 年 = <b>${f2(M.ltP0/M.nRep)} 万元/年</b>`,1);
   }
@@ -3233,11 +3363,11 @@ function calcAppendix(s,M){
   const dcum=[];dc.reduce((a,v,i)=>(dcum[i]=a+v,a+v),0);
   const cumAt=a=>{const r=[];a.reduce((x,v,i)=>(r[i]=x+v,x+v),0);return r;};
   const cumS=cumAt(M.aiCf);
-  const tIdx=(cum,cf)=>cum.findIndex((v,t)=>t>0&&v>=0&&cf[t]>0&&(!M.isCurrent||cum[t-1]<0));
-  const offset=M.isCurrent?1:0;
+  const tIdx=(cum,cf)=>cum.findIndex((v,t)=>t>0&&v>=0&&cf[t]>0&&(M.legacyPayback||cum[t-1]<0));
+  const offset=M.legacyPayback?0:1;
   h=`<div class="calc"><h4><span class="no">09</span>盈利能力指标（附表 11-1）</h4>`;
   h+=fx('财务净现值 NPV',`NPV = Σ CFₜ ÷ (1 + ${pc(i0,0)})ᵗ，t = 0 … ${P-1} = <b>${f2(M.ind.ai.npv)} 万元</b>（各年折现值见附表 11-1「折现净现金流量」行）`);
-  h+=fx('内部收益率 IRR',`使 NPV(IRR) = Σ CFₜ ÷ (1+IRR)ᵗ = 0 的折现率，经迭代求解得 <b>${pc(M.ind.ai.irr)}</b>`);
+  h+=fx('内部收益率 IRR',`使 NPV(IRR) = Σ CFₜ ÷ (1+IRR)ᵗ = 0 的折现率。<b>${irrDisplay(M.ind.ai.irr,M.ind.ai.irrStatus)}</b>`);
   if(isFinite(M.ind.ai.pt)){
     const T=tIdx(cumS,M.aiCf);
     h+=fx('静态投资回收期 Pt',`累计净现金流量在第 ${T} 个时点转正（时点自第 0 年起计）：Pt = ${T-offset} + |${f2(cumS[T-1])}| ÷ ${f2(M.aiCf[T])} = <b>${f2(M.ind.ai.pt)} 年</b>（含建设期）`);
@@ -3287,7 +3417,6 @@ function calcAppendix(s,M){
 /* ================= 启动 ================= */
 renderForm();
 refreshScenSel();
-generate();
 showTab('input');
 window.addEventListener('load',()=>{
   if(typeof echarts==='undefined')return;

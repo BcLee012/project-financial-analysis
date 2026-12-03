@@ -100,12 +100,15 @@ function buildInsights(s,M,J,A){
   if(lossYears)add('profit','watch','亏损年份',`有 ${lossYears} 个运营年利润总额为负，需关注累计未分配利润的恢复情况。`);
 
   /* 现金流 */
-  const fp=M.aiCum.findIndex(v=>v>=0);
+  const fp=M.aiCum.findIndex((value,t)=>t>0&&value>=0&&M.aiCum[t-1]<0);
   add('cashflow','key','现金流指标',`全部投资 NPV ${f2(M.ind.ai.npv)} 万元、IRR ${pc(M.ind.ai.irr)}、静态回收期 ${isFinite(M.ind.ai.pt)?f2(M.ind.ai.pt)+' 年':'未回收'}；累计净现金流${fp>=0?'第 '+fp+' 个时点转正':'未转正'}。`);
-  if(!npvOk||!irrOk)add('cashflow','watch','收益水平','全部投资 NPV<0 或 IRR<基准收益率，项目自身收益不足以覆盖基准要求。');
+  if(!npvOk||(Number.isFinite(M.ind.ai.irr)&&!irrOk))add('cashflow','watch','收益水平',!npvOk?'全部投资 NPV 低于零。':'全部投资 IRR 低于基准收益率。');
+  if(!Number.isFinite(M.ind.ai.irr))add('cashflow','watch','内部收益率待复核',J.items.find(item=>item.key==='irrAi').disp+'。');
 
   /* 资本金现金流 */
-  add('capitalCashflow','key','资本金收益',`资本金 IRR ${pc(M.ind.eq.irr)}、NPV ${f2(M.ind.eq.npv)}；${M.ind.eq.irr>=M.ind.ai.irr?'高于':'低于'}全部投资 IRR ${pc(M.ind.ai.irr)}。`);
+  const irrComparison=Number.isFinite(M.ind.eq.irr)&&Number.isFinite(M.ind.ai.irr)?
+    `；全部投资 IRR ${pc(M.ind.ai.irr)}`:'';
+  add('capitalCashflow','key','资本金收益',`资本金 IRR ${Number.isFinite(M.ind.eq.irr)?pc(M.ind.eq.irr):'待复核'}、NPV ${f2(M.ind.eq.npv)}${irrComparison}。`);
 
   /* 资金来源运用 */
   add('sourceUse','key','资金平衡',`运营期累计盈余资金最小值 ${f2(minCum)} 万元，负值年份 ${negYears} 个。`);
@@ -119,7 +122,7 @@ function buildInsights(s,M,J,A){
   /* 指标汇总 */
   const passed=J.items.filter(i=>i.pass).length;
   const applicable=J.items.filter(i=>i.pass!==null);
-  add('indicators','key','判断指标',`${passed}/${applicable.length} 项适用指标达标。${applicable.filter(i=>!i.pass).map(i=>i.label).join('、')||'无未达标项'}。`);
+  add('indicators','key','判断指标',`${passed}/${applicable.length} 项适用指标达标。${applicable.filter(i=>!i.pass).map(i=>i.label+(i.review?'待复核':'未达标')).join('、')||'其余指标均已核算'}。`);
   if(J.passAll)add('indicators','info','综合评价','全部适用指标达到基准要求。');
 
   /* 盈亏平衡 */

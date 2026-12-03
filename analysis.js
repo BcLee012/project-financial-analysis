@@ -49,13 +49,15 @@ function analyzeModel(s,M,J){
 
   const status=(ok,ref)=>ok===null||ok===undefined?(ref||'—'):ok?'达标':'未达标';
   const checks=Object.fromEntries(J.items.map(it=>[it.key,it.pass]));
+  const checkDetails=Object.fromEntries(J.items.map(it=>[it.key,it]));
+  const {irrAi:projectIrr,irrEq:equityIrr}=Object.fromEntries(J.items.filter(it=>it.review).map(it=>[it.key,it.disp]));
   const icrPass=checks.icr===undefined?(isFinite(minIcr)?minIcr>=1:null):checks.icr;
   const dscrPass=checks.dscr===undefined?(isFinite(minDscr)?minDscr>=1:null):checks.dscr;
   const indicators=[
     {group:'盈利能力',name:'全部投资财务净现值 NPV',value:M.ind.ai.npv,unit:'万元',benchmark:'≥ 0',status:status(M.ind.ai.npv>=0),method:'折现现金流法'},
-    {group:'盈利能力',name:'全部投资内部收益率 IRR',value:M.ind.ai.irr,unit:'',benchmark:'≥ '+pc(s.i0,0),status:status(isFinite(M.ind.ai.irr)&&M.ind.ai.irr>=s.i0),method:'使 NPV=0 的折现率'},
-    {group:'盈利能力',name:'静态投资回收期',value:M.ind.ai.pt,unit:'年',benchmark:'≤ '+s.ptBase,status:status(isFinite(M.ind.ai.pt)&&M.ind.ai.pt<=s.ptBase),method:'累计净现金流量法'},
-    {group:'盈利能力',name:'动态投资回收期',value:M.ind.ai.pd,unit:'年',benchmark:'≤ '+s.pdBase,status:status(isFinite(M.ind.ai.pd)&&M.ind.ai.pd<=s.pdBase),method:'累计折现净现金流量法'},
+    {group:'盈利能力',name:'全部投资内部收益率 IRR',value:M.ind.ai.irr,unit:'',benchmark:'≥ '+pc(s.i0,0),status:projectIrr?'待复核':status(checks.irrAi),method:'使 NPV=0 的折现率'},
+    {group:'盈利能力',name:'静态投资回收期',value:M.ind.ai.pt,unit:'年',benchmark:checkDetails.ptAi.base,status:checkDetails.ptAi.review?'待复核':status(checks.ptAi),method:'累计净现金流量法'},
+    {group:'盈利能力',name:'动态投资回收期',value:M.ind.ai.pd,unit:'年',benchmark:checkDetails.pdAi.base,status:checkDetails.pdAi.review?'待复核':status(checks.pdAi),method:'累计折现净现金流量法'},
     {group:'盈利能力',name:'总投资收益率 ROI',value:M.roiPre,unit:'',benchmark:'参考',status:'参考',method:'EBIT/项目总投资'},
     {group:'盈利能力',name:'资本金净利润率 ROE',value:M.roeNormal,unit:'',benchmark:'参考',status:'参考',method:'净利润/项目资本金'},
     {group:'盈利能力',name:'销售净利率（正常年）',value:div(M.netProfitY[ny],M.revY[ny]),unit:'',benchmark:'参考',status:'参考',method:'净利润/营业收入'},
@@ -149,13 +151,33 @@ function analyzeModel(s,M,J){
   const equityOk=checks.npvEq&&checks.irrEq;
   const debtOk=icrPass!==false&&dscrPass!==false;
   let level='财务可行';
-  if(!npvOk||!irrOk){level='财务不可行（收益不足）';reasons.push('全部投资 NPV<0 或 IRR<基准收益率');}
+  if(!npvOk||(!projectIrr&&!irrOk)){
+    level='财务不可行（收益不足）';
+    if(!npvOk)reasons.push('全部投资 NPV 低于零');
+    if(!projectIrr&&!irrOk)reasons.push('全部投资 IRR 低于基准收益率');
+  }
+  if(projectIrr){
+    if(level==='财务可行')level='财务可行性待复核';
+    reasons.push('全部投资 IRR 待复核：'+projectIrr);
+  }
   if(!survOk){if(level==='财务可行')level='财务生存能力不足';reasons.push('累计盈余资金出现负值');}
   if(!debtOk){if(level==='财务可行')level='存在偿债压力';reasons.push('适用的 ICR 或 DSCR 未达到 1');}
-  if(!ptOk||!pdOk){if(level==='财务可行')level='基本可行（回收期偏长）';reasons.push('静态或动态回收期超过基准');}
-  if(M.isCurrent&&!equityOk){
+  if((!ptOk&&!checkDetails.ptAi.review)||(!pdOk&&!checkDetails.pdAi.review)){
+    if(level==='财务可行')level='基本可行（回收期偏长）';
+    reasons.push('静态或动态回收期未达到已设基准');
+  }
+  if(checkDetails.ptAi.review||checkDetails.pdAi.review){
+    if(level==='财务可行'||level.startsWith('基本可行'))level='财务可行性待复核';
+    reasons.push('静态或动态回收期基准待确认');
+  }
+  if(M.isCurrent&&!equityOk&&(!checks.npvEq||!equityIrr)){
     if(level==='财务可行'||level.startsWith('基本可行'))level='资本金收益未达标';
-    reasons.push('资本金 NPV 或 IRR 未达到基准');
+    if(!checks.npvEq)reasons.push('资本金 NPV 低于零');
+    if(!equityIrr&&!checks.irrEq)reasons.push('资本金 IRR 低于基准收益率');
+  }
+  if(equityIrr){
+    if(level==='财务可行'||level.startsWith('基本可行'))level='财务可行性待复核';
+    reasons.push('资本金 IRR 待复核：'+equityIrr);
   }
   if(!reasons.length)reasons.push('所有适用指标均满足基准');
 
@@ -164,7 +186,7 @@ function analyzeModel(s,M,J){
   const costL=largest(structures.cost);
   const finL=largest(structures.financing);
   const conclusions=[];
-  conclusions.push(`盈利能力：NPV ${f2(M.ind.ai.npv)} 万元、IRR ${pc(M.ind.ai.irr)}，${npvOk&&irrOk?'达到':'未达到'}基准；ROI ${pc(M.roiPre)}、ROE ${pc(M.roeNormal)}。`);
+  conclusions.push(`盈利能力：NPV ${f2(M.ind.ai.npv)} 万元，${npvOk?'达到':'未达到'}基准；IRR ${projectIrr?'待复核':pc(M.ind.ai.irr)+'，'+(irrOk?'达到':'未达到')+'基准'}；ROI ${pc(M.roiPre)}、ROE ${pc(M.roeNormal)}。`);
   conclusions.push(`偿债能力：ICR ${icrPass===null?'不适用':'最低 '+f2(minIcr)}、DSCR ${dscrPass===null?'不适用':'最低 '+f2(minDscr)}。资产负债率最高 ${pc(maxDebt,1)}。`);
   conclusions.push(`生存能力：累计盈余资金最小值 ${f2(minCum)} 万元，负值年份 ${negYears} 个。`);
   conclusions.push(`趋势：计算期内营业收入${revenue.direction}、总成本${totalCost.direction}、净利润${netProfit.direction}；资产负债率${debtTrend.direction}。`);
